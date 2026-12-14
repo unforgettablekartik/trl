@@ -12,7 +12,15 @@ export const metadata: Metadata = {
   // Keep this ~150–160 chars and make it match brand queries.
   description:
     "The Reader’s Lawn — AI book summaries. Search any book or author and get a 3-paragraph (~2,000 words) summary with Reader’s Takeaway and three similar books.",
-  alternates: { canonical: '/' },
+  // No sitewide canonical here: each page declares its own (a canonical of
+  // '/' in the layout told search engines every page was the homepage).
+  robots: {
+    index: true,
+    follow: true,
+    'max-snippet': -1,
+    'max-image-preview': 'large',
+    'max-video-preview': -1,
+  },
   openGraph: {
     type: 'website',
     url: '/',
@@ -79,24 +87,13 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             gtag('config', 'G-2XH7NZB2G2');
           `}
         </Script>
-        {/* Explicit robots snippet allowances (optional but nice) */}
-        <meta name="robots" content="index,follow,max-snippet:-1,max-image-preview:large,max-video-preview:-1" />
-        {/* Redundant explicit meta description to match brand query */}
-        <meta
-          name="description"
-          content="The Reader’s Lawn — AI book summaries. Search any book or author and get a 3-paragraph (~2,000 words) summary with Reader’s Takeaway and three similar books."
-        />
       </head>
       <body>
         {children}
 
-        {/* JSON-LD */}
-        <Script id="ld-website" type="application/ld+json" strategy="afterInteractive">
-          {JSON.stringify(websiteLd)}
-        </Script>
-        <Script id="ld-org" type="application/ld+json" strategy="afterInteractive">
-          {JSON.stringify(orgLd)}
-        </Script>
+        {/* JSON-LD, rendered into the server HTML so crawlers see it without running JS */}
+        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(websiteLd) }} />
+        <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(orgLd) }} />
 
         {/* Vercel Web Analytics */}
         <Analytics />

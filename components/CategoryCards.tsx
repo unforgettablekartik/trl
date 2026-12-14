@@ -4,12 +4,8 @@ import React from 'react';
 import { useRouter } from 'next/navigation';
 import { CATEGORIES } from '../data/books';
 
-interface CategoryCardsProps {
-  onBookSelect?: (bookTitle: string) => void;
-}
-
 /* ---------------- Component ---------------- */
-export default function CategoryCards({ onBookSelect }: CategoryCardsProps = {}) {
+export default function CategoryCards() {
   const router = useRouter();
 
   const handleCardClick = (slug: string) => {

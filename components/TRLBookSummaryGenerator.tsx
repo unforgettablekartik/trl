@@ -25,6 +25,8 @@ interface SummaryPayload {
 /* ---------------- Constants ---------------- */
 const DESIRED_WORDS = 2000;
 const TOLERANCE = 0.15;
+// Results fetched per search (5 shown at a time, "Load 5 more" up to this).
+const MAX_SEARCH_RESULTS = 20;
 
 const SUMMARY_LANGS = [
   { code: 'en', label: 'English (default)' },
@@ -126,7 +128,7 @@ function Logo({ className = '' }: { className?: string }) {
 }
 
 /* ---------------- Hooks ---------------- */
-const useDebounced = (value: string, delay = 450) => {
+const useDebounced = (value: string, delay = 600) => {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => { const t = setTimeout(() => setDebounced(value), delay); return () => clearTimeout(t); }, [value, delay]);
   return debounced;
@@ -168,6 +170,8 @@ export default function TRLBookSummaryGenerator() {
   const [loadingSummary, setLoadingSummary] = useState(false);
   const [summary, setSummary] = useState<SummaryPayload | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  // Language of the summary currently on screen (to tell Generate from Regenerate).
+  const [summaryLangShown, setSummaryLangShown] = useState<string | null>(null);
 
   // Image generation is paused (per spec).
   const headerImage: string | null = null;
@@ -176,6 +180,9 @@ export default function TRLBookSummaryGenerator() {
   const abortSearchRef = useRef<AbortController | null>(null);
   const abortSummaryRef = useRef<AbortController | null>(null);
   const summaryBlockRef = useRef<HTMLDivElement | null>(null);
+  // Key of the search currently shown (or in flight), so the same search is
+  // never sent twice — e.g. pressing Enter and then the debounce firing.
+  const lastSearchKeyRef = useRef<string | null>(null);
 
   const isRtl = RTL_LANGS.has(summaryLang);
 
@@ -190,52 +197,43 @@ export default function TRLBookSummaryGenerator() {
     setLoadingSearch(false);
     setLoadingSummary(false);
     setFromCategory(false); // Reset flag
+    setSearchError(null);
+    lastSearchKeyRef.current = null;
     if (typeof window !== 'undefined') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }
 
-  async function doSearch(q: string, autoSelectFirst = false) {
-    if (!q || q.trim().length < 4) { setBooks([]); setVisibleCount(5); setSearchError(null); return; }
+  function normalizeQuery(q: string) {
+    return q.trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  async function doSearch(rawQuery: string, opts: { force?: boolean } = {}) {
+    const q = normalizeQuery(rawQuery);
+    if (q.length < 4) { setBooks([]); setVisibleCount(5); setSearchError(null); lastSearchKeyRef.current = null; return; }
+    const key = `${q}|${searchAllLangs ? 'all' : 'en'}`;
+    if (!opts.force && key === lastSearchKeyRef.current) return;
+    lastSearchKeyRef.current = key;
+
     try {
       setLoadingSearch(true); setSearchError(null);
       abortSearchRef.current?.abort();
       const ac = new AbortController();
       abortSearchRef.current = ac;
 
-      let data: any | null = null;
-      try {
-        const proxy = new URL('/api/books', window.location.origin);
-        proxy.searchParams.set('q', q);
-        proxy.searchParams.set('maxResults', '30');
-        if (!searchAllLangs && !autoSelectFirst) proxy.searchParams.set('langRestrict', 'en');
-        const pres = await fetch(proxy.toString(), { signal: ac.signal });
-        if (pres.ok) {
-          const json = await pres.json();
-          // A 200 with an `error` field means the proxy's upstream call
-          // failed (rate limit, quota, network) — fall back below instead
-          // of treating it as "zero results".
-          if (!json?.error) data = json;
-        }
-      } catch {}
-      if (!data) {
-        const gurl = new URL('https://www.googleapis.com/books/v1/volumes');
-        gurl.searchParams.set('q', q);
-        gurl.searchParams.set('maxResults', '30');
-        gurl.searchParams.set('printType', 'books');
-        gurl.searchParams.set('orderBy', 'relevance');
-        if (!searchAllLangs && !autoSelectFirst) gurl.searchParams.set('langRestrict', 'en');
-        const gres = await fetch(gurl.toString(), { signal: ac.signal });
-        data = await gres.json();
-      }
+      // All searches go through our proxy: it holds the API key, caches
+      // results and falls back to Open Library if Google Books fails.
+      const proxy = new URL('/api/books', window.location.origin);
+      proxy.searchParams.set('q', q);
+      proxy.searchParams.set('maxResults', String(MAX_SEARCH_RESULTS));
+      if (!searchAllLangs) proxy.searchParams.set('langRestrict', 'en');
+      const res = await fetch(proxy.toString(), { signal: ac.signal });
+      const data = res.ok ? await res.json().catch(() => null) : null;
 
-      // `data` can itself be a Google API error payload (e.g. quota/key
-      // errors return `{ error: { code, message } }` with no `items`).
-      // Surface that distinctly instead of reporting it as "no results".
-      if (data?.error) {
+      if (!data || data.error) {
         setBooks([]); setVisibleCount(5);
-        const msg = typeof data.error === 'string' ? data.error : data.error?.message;
-        setSearchError(msg ? `Book search service error: ${msg}` : 'Book search service returned an error. Please try again.');
+        lastSearchKeyRef.current = null; // allow an immediate retry
+        setSearchError('Book search is temporarily unavailable. Please try again in a few minutes, or pick a book from the categories below.');
         return;
       }
 
@@ -251,57 +249,53 @@ export default function TRLBookSummaryGenerator() {
           categories: v.categories,
           thumbnail: thumb
         } as BookLite;
-      });
+      }).filter((b: BookLite) => b.id && b.title);
 
       setBooks(items); setVisibleCount(5);
       if (!items.length) setSearchError('No results found. Try a shorter query or different spelling.');
-      
-      // Auto-select first result if requested (for category selections)
-      if (autoSelectFirst && items.length > 0) {
-        setSelected(items[0]);
-        // Scroll to the selection after a brief delay to allow rendering
-        setTimeout(() => {
-          if (typeof window !== 'undefined') {
-            window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
-          }
-        }, 100);
-      }
     } catch (e: any) {
-      if (e?.name !== 'AbortError') { console.error(e); setSearchError('Could not reach the books service. Please try again.'); }
+      if (e?.name !== 'AbortError') {
+        console.error(e);
+        lastSearchKeyRef.current = null;
+        setSearchError('Could not reach the books service. Please check your connection and try again.');
+      }
     } finally {
       setLoadingSearch(false);
     }
   }
 
-  // Handle book query parameter from URL (when coming from category pages)
+  // Read deep-link parameters once on load:
+  //  ?book=Title[&author=Name] — from category pages: summarise that book.
+  //  ?q=term                   — from the site search box in Google results.
   useEffect(() => {
-    if (typeof window !== 'undefined' && !initialBookLoad) {
-      const params = new URLSearchParams(window.location.search);
-      const bookTitle = params.get('book');
-      if (bookTitle) {
-        setQuery(bookTitle);
-        setFromCategory(true);
-        setInitialBookLoad(true);
-        // Create a minimal book object and trigger summary generation
-        const minimalBook: BookLite = {
-          id: `url-${Date.now()}`,
-          title: bookTitle,
-          authors: [],
-          thumbnail: ''
-        };
-        setSelected(minimalBook);
-        setHasGenerated(false);
-        // Automatically generate summary after a brief delay to ensure state is updated
-        const SUMMARY_DELAY_MS = 500;
-        setTimeout(() => {
-          generateSummaryForBook(minimalBook, summaryLang);
-        }, SUMMARY_DELAY_MS);
-      }
+    if (typeof window === 'undefined' || initialBookLoad) return;
+    setInitialBookLoad(true);
+    const params = new URLSearchParams(window.location.search);
+    const bookTitle = params.get('book');
+    const author = params.get('author');
+    const q = params.get('q');
+    if (bookTitle) {
+      setQuery(bookTitle);
+      setFromCategory(true);
+      const book: BookLite = {
+        id: `url-${Date.now()}`,
+        title: bookTitle,
+        authors: author ? [author] : [],
+        thumbnail: ''
+      };
+      setSelected(book);
+      void generateSummary(book, summaryLang);
+    } else if (q) {
+      setQuery(q); // the debounced search below picks it up
     }
   }, []);
 
   useEffect(() => {
-    if (!debouncedQuery || debouncedQuery.trim().length < 4) { setBooks([]); setVisibleCount(5); return; }
+    if (!debouncedQuery || debouncedQuery.trim().length < 4) {
+      setBooks([]); setVisibleCount(5); setSearchError(null);
+      lastSearchKeyRef.current = null;
+      return;
+    }
     // Don't search if we have a selection from category
     if (fromCategory) return;
     setHasGenerated(false);
@@ -344,103 +338,37 @@ export default function TRLBookSummaryGenerator() {
     return `trl:sum:${(b.title || '').toLowerCase()}|${(b.authors?.[0] || '').toLowerCase()}|${lang}`;
   }
 
-  async function handleGenerate() {
-    if (!selected) return;
-    setHasGenerated(true);
-    setLoadingSummary(true); setSummary(null); setSummaryError(null);
-
-    // Local cache check (client-side)
-    try {
-      const key = cacheKey(selected, summaryLang);
-      const cached = typeof window !== 'undefined' ? localStorage.getItem(key) : null;
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        const normalized = normalizeSummary(parsed);
-        if (normalized) {
-          setSummary(normalized);
-          setLoadingSummary(false);
-          return;
-        }
-      }
-    } catch {}
-
-    // Create AbortController for this request
-    abortSummaryRef.current?.abort();
-    const ac = new AbortController();
-    abortSummaryRef.current = ac;
-
-    const body = {
-      title: selected.title,
-      authors: selected.authors,
-      publishedDate: selected.publishedDate,
-      description: selected.description,
-      categories: selected.categories,
-      desiredWords: DESIRED_WORDS,
-      tolerance: TOLERANCE,
-      language: summaryLang,
-    };
-
-    try {
-      const sumRes = await fetch('/api/summarize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: ac.signal,
-      });
-
-      if (sumRes.ok) {
-        let raw: any = null;
-        try { raw = await sumRes.json(); } catch {}
-        if (raw && typeof raw === 'string') { try { raw = JSON.parse(raw); } catch {} }
-        const normalized = normalizeSummary(raw);
-        if (normalized) {
-          setSummary(normalized);
-          // store in cache
-          try {
-            const key = cacheKey(selected, summaryLang);
-            localStorage.setItem(key, JSON.stringify(raw));
-          } catch {}
-        } else {
-          setSummaryError('The summary came back in an unexpected format. Please try again.');
-        }
-      } else {
-        if (sumRes.status !== 499) {
-          setSummaryError(await sumRes.text() || 'Summary service returned an error.');
-        }
-      }
-    } catch (e: any) {
-      if (e?.name !== 'AbortError') {
-        console.error(e);
-        setSummaryError('Request failed. Please check your connection and try again.');
-      }
-    } finally {
-      setLoadingSummary(false);
-    }
+  // Turn a failed summary response into a message fit for readers; the raw
+  // server/OpenAI text goes to the console only.
+  async function summaryErrorMessage(res: Response): Promise<string> {
+    const detail = await res.text().catch(() => '');
+    console.error(`Summary request failed (${res.status}): ${detail}`);
+    if (res.status === 503) return 'Summaries are temporarily unavailable. Please try again later.';
+    if (res.status === 429) return 'Too many summary requests right now. Please wait a minute and try again.';
+    return 'We couldn’t generate this summary. Please try again.';
   }
 
-  // Function to generate summary for a specific book (used for category selections)
-  async function generateSummaryForBook(book: BookLite, lang: string) {
+  // Generate (or load from cache) the summary for `book` in `lang`.
+  // With `force`, skip both caches and ask for a fresh summary (Regenerate).
+  async function generateSummary(book: BookLite, lang: string, force = false) {
     setHasGenerated(true);
     setLoadingSummary(true);
     setSummary(null);
     setSummaryError(null);
 
-    // Local cache check (client-side)
-    try {
-      const key = cacheKey(book, lang);
-      const cached = typeof window !== 'undefined' ? localStorage.getItem(key) : null;
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        const normalized = normalizeSummary(parsed);
+    const key = cacheKey(book, lang);
+    if (!force) {
+      try {
+        const cached = typeof window !== 'undefined' ? localStorage.getItem(key) : null;
+        const normalized = cached ? normalizeSummary(JSON.parse(cached)) : null;
         if (normalized) {
-          setSummary(normalized);
+          setSummary(normalized); setSummaryLangShown(lang);
           setLoadingSummary(false);
           return;
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
-    // Create AbortController for this request
     abortSummaryRef.current?.abort();
     const ac = new AbortController();
     abortSummaryRef.current = ac;
@@ -454,6 +382,7 @@ export default function TRLBookSummaryGenerator() {
       desiredWords: DESIRED_WORDS,
       tolerance: TOLERANCE,
       language: lang,
+      force,
     };
 
     try {
@@ -470,19 +399,13 @@ export default function TRLBookSummaryGenerator() {
         if (raw && typeof raw === 'string') { try { raw = JSON.parse(raw); } catch {} }
         const normalized = normalizeSummary(raw);
         if (normalized) {
-          setSummary(normalized);
-          // store in cache
-          try {
-            const key = cacheKey(book, lang);
-            localStorage.setItem(key, JSON.stringify(raw));
-          } catch {}
+          setSummary(normalized); setSummaryLangShown(lang);
+          try { localStorage.setItem(key, JSON.stringify(raw)); } catch {}
         } else {
           setSummaryError('The summary came back in an unexpected format. Please try again.');
         }
-      } else {
-        if (sumRes.status !== 499) {
-          setSummaryError(await sumRes.text() || 'Summary service returned an error.');
-        }
+      } else if (sumRes.status !== 499) {
+        setSummaryError(await summaryErrorMessage(sumRes));
       }
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
@@ -490,8 +413,17 @@ export default function TRLBookSummaryGenerator() {
         setSummaryError('Request failed. Please check your connection and try again.');
       }
     } finally {
-      setLoadingSummary(false);
+      // Only the latest request may clear the loading state.
+      if (abortSummaryRef.current === ac) setLoadingSummary(false);
     }
+  }
+
+  function handleGenerate() {
+    if (!selected) return;
+    // "Regenerate" (same book, same language as the summary on screen)
+    // must produce a new summary, not return the cached one.
+    const force = !!summary && summaryLangShown === summaryLang;
+    void generateSummary(selected, summaryLang, force);
   }
 
   function cancelSummary() {
@@ -548,7 +480,7 @@ export default function TRLBookSummaryGenerator() {
 
   async function sendFeedback(kind: 'up'|'down') {
     try {
-      await fetch('/api/feedback', {
+      const res = await fetch('/api/feedback', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
         body: JSON.stringify({
@@ -558,9 +490,9 @@ export default function TRLBookSummaryGenerator() {
           query,
         }),
       });
-      alert('Thanks for the feedback!');
+      alert(res.ok ? 'Thanks for the feedback!' : 'Sorry, we couldn’t save your feedback right now. Please try again later.');
     } catch {
-      // silent
+      alert('Sorry, we couldn’t send your feedback. Please check your connection and try again.');
     }
   }
 
@@ -574,7 +506,7 @@ export default function TRLBookSummaryGenerator() {
     setSummary(null);
     setSummaryError(null);
     setBooks([]);
-    void doSearch(q);
+    void doSearch(q, { force: true });
     if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -594,7 +526,7 @@ export default function TRLBookSummaryGenerator() {
             </div>
           </div>
           <div className="trl-header__actions">
-            <Button variant="outline" onClick={() => { window.location.reload(); }}>New Session</Button>
+            <Button variant="outline" onClick={() => { window.location.href = '/'; }}>New Session</Button>
           </div>
         </div>
       </header>
@@ -620,7 +552,7 @@ export default function TRLBookSummaryGenerator() {
                   placeholder="Search by book or author (e.g., 'Sapiens' or 'Haruki Murakami')"
                   value={query}
                   onChange={(e) => { setQuery(e.target.value); setFromCategory(false); }}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { setFromCategory(false); void doSearch(query); } }}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !loadingSearch) { setFromCategory(false); void doSearch(query, { force: !!searchError }); } }}
                 />
               </div>
               <div className="trl-search__row">
@@ -636,7 +568,7 @@ export default function TRLBookSummaryGenerator() {
               <div className="trl-search__actions">
                 <Button
                   variant="search"
-                  onClick={() => { setFromCategory(false); void doSearch(query); }}
+                  onClick={() => { setFromCategory(false); void doSearch(query, { force: !!searchError }); }}
                   disabled={query.trim().length < 4 || loadingSearch}
                 >
                   SEARCH
@@ -648,29 +580,7 @@ export default function TRLBookSummaryGenerator() {
 
           {/* Category Cards - shown when no search results */}
           {!loadingSearch && books.length === 0 && !selected && (
-            <CategoryCards onBookSelect={(bookTitle) => {
-              // Create a minimal book object directly without searching
-              const minimalBook: BookLite = {
-                id: `category-${Date.now()}`,
-                title: bookTitle,
-                authors: [],
-                thumbnail: ''
-              };
-              setSelected(minimalBook);
-              setQuery(bookTitle);
-              setHasGenerated(false);
-              setSummary(null);
-              setSummaryError(null);
-              setFromCategory(true); // Set flag to prevent debounced search
-              // Automatically generate summary for the selected book
-              generateSummaryForBook(minimalBook, summaryLang);
-              // Scroll to the selection after a brief delay
-              setTimeout(() => {
-                if (typeof window !== 'undefined') {
-                  window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
-                }
-              }, 100);
-            }} />
+            <CategoryCards />
           )}
 
           {/* Suggestions */}

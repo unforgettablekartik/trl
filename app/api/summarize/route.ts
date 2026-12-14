@@ -87,6 +87,7 @@ export async function POST(req: NextRequest) {
     const {
       title, authors, publishedDate, description, categories,
       desiredWords = 2000, tolerance = 0.15, language = 'en',
+      force = false, // "Regenerate": skip the cached summary and write a fresh one
     } = body || {};
 
     if (!title) return new Response('Missing title', { status: 400 });
@@ -97,7 +98,7 @@ export async function POST(req: NextRequest) {
       (typeof language === 'string' ? language : 'English');
 
     const cacheKey = `trl:sum:${hashKey({ title, authors, publishedDate, desiredWords, language: targetLanguage })}`;
-    const cached = await kvGet(cacheKey);
+    const cached = force ? null : await kvGet(cacheKey);
     if (cached && cached.summary) {
       return new Response(JSON.stringify(cached), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }

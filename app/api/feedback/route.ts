@@ -4,19 +4,28 @@ import { NextRequest } from 'next/server';
 const KV_URL = process.env.UPSTASH_REDIS_REST_URL || '';
 const KV_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || '';
 
-async function kvLPush(key: string, value: any) {
-  if (!KV_URL || !KV_TOKEN) return;
+// Returns whether the record was actually stored.
+async function kvLPush(key: string, value: any): Promise<boolean> {
+  if (!KV_URL || !KV_TOKEN) {
+    console.error('[api/feedback] UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN not set; feedback not stored');
+    return false;
+  }
   const payload = typeof value === 'string' ? value : JSON.stringify(value);
-  await fetch(`${KV_URL}/lpush/${encodeURIComponent(key)}/${encodeURIComponent(payload)}`, {
+  const res = await fetch(`${KV_URL}/lpush/${encodeURIComponent(key)}/${encodeURIComponent(payload)}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${KV_TOKEN}` },
     cache: 'no-store',
   });
+  if (!res.ok) {
+    console.error(`[api/feedback] LPUSH failed: ${res.status}`);
+    return false;
+  }
   // keep 60 days: set TTL if new
   await fetch(`${KV_URL}/expire/${encodeURIComponent(key)}/5184000`, { // 60*24*60*60
     method: 'POST',
     headers: { Authorization: `Bearer ${KV_TOKEN}` },
   });
+  return true;
 }
 
 function nowIST() {
@@ -53,7 +62,8 @@ export async function POST(req: NextRequest) {
     };
 
     const listKey = `trl:fb:${istDateKey}`; // per-day list in IST
-    await kvLPush(listKey, record);
+    const stored = await kvLPush(listKey, record);
+    if (!stored) return new Response('Feedback storage unavailable', { status: 503 });
 
     return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   } catch (e: any) {

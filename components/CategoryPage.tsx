@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
 /* ---------------- Types ---------------- */
@@ -12,94 +12,74 @@ interface Book {
 }
 
 interface CategoryPageProps {
-  categoryId: string;
   categoryTitle: string;
   books: Book[];
   tags: { text: string; color: string }[];
-  onBookSelect?: (bookTitle: string) => void;
+}
+
+/* ---------------- Helpers ---------------- */
+// Inline SVG placeholder shown when a cover can't be found.
+function svgPlaceholder(title: string): string {
+  const t = title.replace(/[<>&"']/g, '').slice(0, 20);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180" viewBox="0 0 120 180">
+      <rect width="120" height="180" fill="#E6FAFD"/>
+      <text x="50%" y="50%" text-anchor="middle" dy="0.3em" fill="#06B6D4" font-family="Arial, sans-serif" font-size="10" font-weight="bold">
+        <tspan x="50%" dy="0">${t.slice(0, 10)}</tspan>
+        ${t.length > 10 ? `<tspan x="50%" dy="1.2em">${t.slice(10)}</tspan>` : ''}
+      </text>
+    </svg>`;
+  // encodeURIComponent (not btoa) so non-Latin-1 characters can't throw.
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+// Covers come from /api/cover (Open Library, CDN-cached) and load lazily as
+// the user scrolls, so a page view no longer fires ~100 Google Books searches.
+function coverUrl(book: Book): string {
+  const params = new URLSearchParams({ title: book.title });
+  if (book.authors?.[0]) params.set('author', book.authors[0]);
+  return `/api/cover?${params.toString()}`;
+}
+
+function Cover({ book }: { book: Book }) {
+  const [failed, setFailed] = useState(false);
+  const ref = useRef<HTMLImageElement | null>(null);
+  // An image can fail before React hydrates and attaches onError, so also
+  // check on mount whether it already finished loading without any pixels.
+  useEffect(() => {
+    const img = ref.current;
+    if (img && img.complete && img.naturalWidth === 0) setFailed(true);
+  }, []);
+  return (
+    <img
+      ref={ref}
+      src={failed ? svgPlaceholder(book.title) : coverUrl(book)}
+      alt={book.title}
+      className="book-cover"
+      loading="lazy"
+      onError={() => setFailed(true)}
+    />
+  );
 }
 
 /* ---------------- Component ---------------- */
-export default function CategoryPage({ 
-  categoryId, 
-  categoryTitle, 
-  books: initialBooks, 
+export default function CategoryPage({
+  categoryTitle,
+  books,
   tags,
-  onBookSelect 
 }: CategoryPageProps) {
   const router = useRouter();
-  const [books, setBooks] = useState<Book[]>(initialBooks);
-  const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
-
-  // Generate an inline SVG placeholder
-  const generateSVGPlaceholder = (title: string): string => {
-    // Sanitize title to prevent any potential issues
-    const sanitizedTitle = title.replace(/[<>&"']/g, '').slice(0, 20);
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180" viewBox="0 0 120 180">
-      <rect width="120" height="180" fill="#E6FAFD"/>
-      <text x="50%" y="50%" text-anchor="middle" dy="0.3em" fill="#06B6D4" font-family="Arial, sans-serif" font-size="10" font-weight="bold">
-        <tspan x="50%" dy="0">${sanitizedTitle.slice(0, 10)}</tspan>
-        ${sanitizedTitle.length > 10 ? `<tspan x="50%" dy="1.2em">${sanitizedTitle.slice(10)}</tspan>` : ''}
-      </text>
-    </svg>`;
-    return `data:image/svg+xml;base64,${btoa(svg)}`;
-  };
-
-  // Fetch book covers from Google Books API with fallback to placeholders
-  const fetchBookCovers = async (booksToFetch: Book[]): Promise<Book[]> => {
-    const booksWithCovers = await Promise.all(
-      booksToFetch.map(async (book) => {
-        try {
-          const response = await fetch(
-            `/api/books?q=${encodeURIComponent(book.title)}&maxResults=1`,
-            { signal: AbortSignal.timeout(3000) }
-          );
-          if (response.ok) {
-            const data = await response.json();
-            if (data.items && data.items.length > 0) {
-              const volumeInfo = data.items[0].volumeInfo;
-              const thumbnail = volumeInfo?.imageLinks?.thumbnail || volumeInfo?.imageLinks?.smallThumbnail || '';
-              if (thumbnail) {
-                return {
-                  ...book,
-                  thumbnail: thumbnail.replace(/^http:/, 'https:'),
-                  authors: volumeInfo?.authors || book.authors
-                };
-              }
-            }
-          }
-        } catch (error) {
-          // Silently fail and use placeholder
-        }
-        return {
-          ...book,
-          thumbnail: generateSVGPlaceholder(book.title)
-        };
-      })
-    );
-    
-    return booksWithCovers;
-  };
-
-  // Fetch book covers on mount
-  useEffect(() => {
-    const loadBooks = async () => {
-      setLoading(true);
-      const booksWithCovers = await fetchBookCovers(initialBooks);
-      setBooks(booksWithCovers);
-      setLoading(false);
-    };
-    loadBooks();
-  }, []);
 
   const handleBackClick = () => {
     router.push('/');
   };
 
   const handleBookClick = (book: Book) => {
-    // Navigate back to homepage with book title to trigger summary
-    router.push(`/?book=${encodeURIComponent(book.title)}`);
+    // Navigate back to homepage with the book (and author, to disambiguate
+    // short titles) to trigger a summary.
+    const params = new URLSearchParams({ book: book.title });
+    if (book.authors?.[0]) params.set('author', book.authors[0]);
+    router.push(`/?${params.toString()}`);
   };
 
   // Filter books based on search query
@@ -166,9 +146,7 @@ export default function CategoryPage({
               </div>
             </div>
 
-            {loading ? (
-              <div className="trl-loading">Loading book collection...</div>
-            ) : filteredBooks.length > 0 ? (
+            {filteredBooks.length > 0 ? (
               <div className="trl-books-grid">
                 {filteredBooks.map((book) => (
                   <button
@@ -176,14 +154,7 @@ export default function CategoryPage({
                     className="trl-book-item"
                     onClick={() => handleBookClick(book)}
                   >
-                    {book.thumbnail && (
-                      <img 
-                        src={book.thumbnail} 
-                        alt={book.title}
-                        className="book-cover"
-                        loading="lazy"
-                      />
-                    )}
+                    <Cover book={book} />
                     <div className="book-info">
                       <div className="book-title">{book.title}</div>
                       {book.authors && book.authors.length > 0 && (
@@ -201,7 +172,7 @@ export default function CategoryPage({
           </div>
 
           <div className="trl-footer">
-            Built for <b>The Reader's Lawn</b>. Click any book to generate an instant AI summary.
+            Built for <b>The Reader&apos;s Lawn®</b>. Click any book to generate an instant AI summary.
           </div>
         </div>
       </main>
@@ -274,12 +245,6 @@ export default function CategoryPage({
         .trl-book-search:focus {
           border-color: var(--brand-500);
           box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.16);
-        }
-        .trl-loading {
-          text-align: center;
-          padding: 48px 24px;
-          color: var(--muted);
-          font-size: 16px;
         }
         .trl-books-grid {
           display: grid;
